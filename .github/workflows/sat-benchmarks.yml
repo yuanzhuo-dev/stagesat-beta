@@ -1,0 +1,64 @@
+name: SAT Benchmarks CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      timeout_seconds:
+        description: "Per-benchmark solve timeout in seconds"
+        required: false
+        default: "1200"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sat-check:
+    name: SAT Check (shard ${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build Cython extensions
+        run: make cython
+
+      - name: Run SAT benchmark shard
+        run: |
+          python scripts/ci_sat_check.py \
+            --csv bench_to_test_sat.csv \
+            --timeout "${{ github.event.inputs.timeout_seconds || '1200' }}" \
+            --retries 2 \
+            --shard "${{ matrix.shard }}" \
+            --num-shards 8 \
+            --report "ci-results-shard-${{ matrix.shard }}.csv"
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sat-results-shard-${{ matrix.shard }}
+          path: ci-results-shard-${{ matrix.shard }}.csv
+          if-no-files-found: ignore

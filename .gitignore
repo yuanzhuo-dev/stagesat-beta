@@ -1,0 +1,9 @@
+__pycache__/
+
+# Benchmark modules and Cython build products
+/build/
+/src/optimization/build/
+/src/optimization/mcmc.c
+/src/optimization/mcmc_cython*.so
+/src/optimization/*.html
+/Benchmarks/non-incremental/
