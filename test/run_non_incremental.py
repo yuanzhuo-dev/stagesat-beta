@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Run the local StageSAT sources on Benchmarks/non-incremental.
 
-    python test/run_non_incremental.py
-    python test/run_non_incremental.py --resume
+    python test/run_non_incremental.py --jobs 4
+    python test/run_non_incremental.py --resume --jobs 8
+
+To move a run, stop it and copy the CSV and benchmark tree to the new
+checkout. Resume matches paths relative to Benchmarks/non-incremental,
+including recorded errors and timeouts. Only one runner should use a CSV.
 
 time is StageSAT's --time in seconds, blank when unavailable. if_failed
 contains a diagnostic for compilation errors, solver crashes and malformed
@@ -10,6 +14,7 @@ output. It stays blank for ordinary verdicts and timeouts.
 """
 
 import argparse
+import asyncio
 import csv
 import math
 import os
@@ -40,21 +45,27 @@ def prepare(work):
     subprocess.run(["make", "cython"], cwd=work, check=True)
 
 
-def run_command(command, work, timeout):
-    # Kill the whole make process group on timeout, including clang or the
-    # generator, before reusing this directory for the next benchmark.
-    with subprocess.Popen(command, cwd=work, start_new_session=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace") as proc:
+async def run_command(command, work, timeout):
+    proc = await asyncio.create_subprocess_exec(
+        *command, cwd=work, start_new_session=True,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(timeout):
+            stdout, stderr = await proc.communicate()
+    except (TimeoutError, asyncio.CancelledError):
+        # Stop make's descendants too, before reusing or deleting this workspace.
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
             os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-            raise
-        if proc.returncode:
-            raise subprocess.CalledProcessError(proc.returncode, command, stdout, stderr)
-        return stdout, stderr
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
+        raise
+    stdout = stdout.decode(errors="replace")
+    stderr = stderr.decode(errors="replace")
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, command, stdout, stderr)
+    return stdout, stderr
 
 
 def diagnostic(text):
@@ -62,17 +73,18 @@ def diagnostic(text):
     return " | ".join(line.strip() for line in text.splitlines() if line.strip())[-2000:]
 
 
-def run_benchmark(path, work, args):
+async def run_benchmark(path, work, args):
     shutil.copyfile(path, work / "input.smt2")
     stage = "compile"
     try:
-        run_command(["make", "-j1", "clean", "compile", "IN=input.smt2"],
-                    work, args.compile_timeout)
+        await run_command(
+            ["make", "-j1", "clean", "compile", "IN=input.smt2"], work, args.compile_timeout
+        )
         stage = "solve"
-        output, stderr = run_command(
+        output, stderr = await run_command(
             [sys.executable, "stagesat.py", "--bench", "--time"], work, args.timeout
         )
-    except subprocess.TimeoutExpired:
+    except TimeoutError:
         return f"{stage}_timeout", "", ""
     except subprocess.CalledProcessError as exc:
         reason = f"{stage}: {exc}"
@@ -96,13 +108,40 @@ def run_benchmark(path, work, args):
     return verdict, seconds, ""
 
 
+async def run_pending(pending, workspaces, args, output):
+    # Workers share one event loop. Taking a path and writing a complete CSV
+    # row each happen without an await, so neither operation needs a lock.
+    queue = iter(pending)
+    writer = csv.writer(output)
+    completed = 0
+
+    async def worker(work):
+        nonlocal completed
+        for path in queue:
+            name = path.relative_to(SUITE).as_posix()
+            print(f"[{work.name}] Starting {name}", flush=True)
+            verdict, seconds, reason = await run_benchmark(path, work, args)
+            writer.writerow([name, verdict, seconds, reason])
+            output.flush()
+            completed += 1
+            print(f"[{completed}/{len(pending)}] {name} {verdict}  time={seconds}  if_failed={reason}",
+                  flush=True)
+
+    async with asyncio.TaskGroup() as group:
+        for work in workspaces:
+            group.create_task(worker(work))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="CSV path (default: %(default)s)")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel workers (default: 1)")
     parser.add_argument("--resume", action="store_true", help="Skip paths already recorded in the CSV")
     parser.add_argument("--compile-timeout", type=int, default=300, help="Compile limit in seconds (default: 300)")
     parser.add_argument("--timeout", type=int, default=1200, help="Solve limit in seconds (default: 1200)")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if min(args.compile_timeout, args.timeout) <= 0:
         parser.error("Timeouts must be positive")
     paths = sorted(SUITE.rglob("*.smt2"))
@@ -132,20 +171,23 @@ def main():
             parser.error(f"Missing {tool} on PATH. Activate the StageSAT environment first.")
 
     with tempfile.TemporaryDirectory(dir=ROOT / "test") as tmp:
-        work = Path(tmp)
-        prepare(work)
+        workspaces = [Path(tmp) / f"worker-{i + 1}" for i in range(min(args.jobs, len(pending)))]
+        print(f"{len(paths) - len(pending)} recorded, {len(pending)} pending, "
+              f"{len(workspaces)} worker(s)", flush=True)
+        # Build Cython once on this machine, then give each worker its own copy.
+        first = workspaces[0]
+        first.mkdir()
+        prepare(first)
+        for work in workspaces[1:]:
+            shutil.copytree(first, work, ignore=shutil.ignore_patterns("build", "__pycache__"))
         with args.output.open("a" if append else "x", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
             if not append:
-                writer.writerow(HEADER)
+                csv.writer(f).writerow(HEADER)
                 f.flush()
-            for index, path in enumerate(pending, start=1):
-                name = path.relative_to(SUITE).as_posix()
-                print(f"[{index}/{len(pending)}] {name}", flush=True)
-                verdict, seconds, reason = run_benchmark(path, work, args)
-                writer.writerow([name, verdict, seconds, reason])
-                f.flush()
-                print(f"  {verdict}  time={seconds}  if_failed={reason}", flush=True)
+            try:
+                asyncio.run(run_pending(pending, workspaces, args, f))
+            except KeyboardInterrupt:
+                sys.exit("Interrupted. Use --resume to continue from the saved CSV.")
 
 
 if __name__ == "__main__":
