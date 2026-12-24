@@ -3,6 +3,7 @@
 
 import csv
 import fcntl
+import math
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SUITE = ROOT / "Benchmarks" / "non-incremental"
 OUTPUT = HERE / "stagesat_sat_results.csv"
+HEADER = ["bench_name", "verdict", "time", "if_failed"]
 TIMEOUT = 20 * 60
+
+
+def failure(verdict, reason, result):
+    detail = result.stderr.strip() or result.stdout.strip()
+    message = " | ".join(detail.splitlines())[-2000:]
+    return verdict, "", f"{reason}: {message}" if message else reason
 
 
 def solve(work):
@@ -22,16 +30,22 @@ def solve(work):
         try:
             result = subprocess.run(
                 [sys.executable, "stagesat.py", "--bench", "--time"], cwd=work,
-                stdout=subprocess.PIPE, text=True, check=True, timeout=TIMEOUT,
+                capture_output=True, text=True, errors="replace", timeout=TIMEOUT,
             )
         except subprocess.TimeoutExpired:
-            return "timeout", TIMEOUT
-        verdict, seconds = result.stdout.split()[-2:]
-        if verdict not in ("sat", "unsat", "unknown"):
-            raise ValueError(result.stdout)
+            return "timeout", TIMEOUT, ""
+        if result.returncode:
+            return failure("error", f"StageSAT exit {result.returncode}", result)
+        try:
+            verdict, seconds = result.stdout.split()[-2:]
+            elapsed = float(seconds)
+            if verdict not in ("sat", "unsat", "unknown") or not math.isfinite(elapsed) or elapsed < 0:
+                raise ValueError
+        except ValueError:
+            return failure("error", "Invalid StageSAT output", result)
         if verdict != "unsat":
             break
-    return verdict, float(seconds)
+    return verdict, elapsed, ""
 
 
 def benchmark(name, source):
@@ -43,21 +57,37 @@ def benchmark(name, source):
         (work / "input.smt2").symlink_to(SUITE / name)
         build = subprocess.run(
             ["timeout", str(TIMEOUT), "make", "-j1", "compile", "IN=input.smt2"],
-            cwd=work, capture_output=True, text=True,
+            cwd=work, capture_output=True, text=True, errors="replace",
         )
         if build.returncode == 124:
-            return "timeout", TIMEOUT
+            return "timeout", TIMEOUT, ""
         if build.returncode:
-            print(name, build.stderr[-500:], file=sys.stderr)
-            return "compile_error", ""
-        try:
-            return solve(work)
-        except (subprocess.CalledProcessError, ValueError) as exc:
-            print(name, exc, file=sys.stderr)
-            return "error", ""
+            return failure("compile_error", f"make exit {build.returncode}", build)
+        return solve(work)
+
+
+def upgrade_results():
+    if not OUTPUT.exists():
+        return
+    with OUTPUT.open(newline="") as old:
+        fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rows = csv.reader(old)
+        header = next(rows, None)
+        if header in (None, HEADER):
+            return
+        if header != HEADER[:-1]:
+            raise ValueError(f"Unexpected CSV header: {header}")
+        with TemporaryDirectory(dir=OUTPUT.parent) as tmp:
+            path = Path(tmp) / OUTPUT.name
+            with path.open("w", newline="") as new:
+                writer = csv.writer(new)
+                writer.writerow(HEADER)
+                writer.writerows([*row, ""] for row in rows)
+            path.replace(OUTPUT)
 
 
 def main():
+    upgrade_results()
     with (HERE / "qf_fp_2026_sat.csv").open(newline="") as f:
         names = [row["bench_name"] for row in csv.DictReader(f) if row["ref"] == "sat"]
     with OUTPUT.open("a+", newline="") as out, TemporaryDirectory() as tmp:
@@ -69,7 +99,7 @@ def main():
             return
         writer = csv.writer(out)
         if not out.tell():
-            writer.writerow(["bench_name", "verdict", "time"])
+            writer.writerow(HEADER)
             out.flush()
         source = Path(tmp)
         (source / "STAGESAT_IN.txt").touch()
@@ -82,7 +112,11 @@ def main():
         with ThreadPoolExecutor(max_workers=4) as pool:
             pending = {pool.submit(benchmark, n, source): n for n in names}
             for task in as_completed(pending):
-                writer.writerow([pending[task], *task.result()])
+                try:
+                    result = task.result()
+                except Exception as exc:
+                    result = "error", "", f"{type(exc).__name__}: {exc}"
+                writer.writerow([pending[task], *result])
                 out.flush()
 
 
